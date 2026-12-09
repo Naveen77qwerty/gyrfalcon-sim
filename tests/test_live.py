@@ -147,6 +147,19 @@ def test_bad_knobs_are_rejected_at_the_edge(bad):
         validate_knobs(bad)
 
 
+@pytest.mark.parametrize("knob", ["seed", "n_packets", "n_paths", "n_flows"])
+@pytest.mark.parametrize("bad", [True, False, 1.5, 2.75, "1.5"])
+def test_integer_knobs_reject_booleans_and_fractions(knob, bad):
+    """`int(value)` used to turn True into 1 and truncate 1.5 to 1 instead of refusing it."""
+    with pytest.raises(KnobError, match=f"{knob} must be an integer"):
+        validate_knobs({knob: bad})
+
+
+@pytest.mark.parametrize("value, expected", [(0, 0), (1, 1), (7, 7), (7.0, 7), ("7", 7)])
+def test_integer_knobs_still_accept_integer_values(value, expected):
+    assert validate_knobs({"seed": value}) == {"seed": expected}
+
+
 def test_good_knobs_pass_validation():
     clean = validate_knobs({"loss": 0.02, "reorder": 0.5, "slow": 4,
                             "transport": "sr", "n_packets": 10})

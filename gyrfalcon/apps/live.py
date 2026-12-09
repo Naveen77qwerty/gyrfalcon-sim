@@ -11,8 +11,9 @@ Three properties this module is responsible for, each covered by `tests/test_liv
 - Stepping does not change the simulation. Events are pulled with `Simulator.step`, so a live
   log must equal an offline run of the same seed.
 - Knobs are validated at the edge. Values arrive from a browser, so an unknown key, an
-  out-of-range loss, or an unimplemented transport is rejected before it can reach the
-  simulator, and a rejection leaves the run untouched.
+  out-of-range loss, a fractional or boolean value for an integer knob, or an unimplemented
+  transport is rejected before it can reach the simulator, and a rejection leaves the run
+  untouched.
 - Chaos is visible. Every accepted command is echoed back with the resulting knobs, because a
   live run whose parameters cannot be read is not evidence of anything.
 
@@ -86,9 +87,28 @@ class KnobError(ValueError):
     """A knob arrived from the client that must not be applied."""
 
 
+def _validate_int(key: str, value: Any) -> int:
+    """Return `value` as an integer without truncating or treating booleans as 0/1."""
+    if isinstance(value, bool):
+        raise KnobError(f"{key} must be an integer, got {value!r}")
+    if isinstance(value, int):
+        return value
+    if isinstance(value, float):
+        if not value.is_integer():
+            raise KnobError(f"{key} must be an integer, got {value!r}")
+        return int(value)
+    if isinstance(value, str):
+        try:
+            return int(value, 10)
+        except ValueError:
+            raise KnobError(f"{key} must be an integer, got {value!r}") from None
+    raise KnobError(f"{key} must be an integer, got {value!r}")
+
+
 def validate_knobs(knobs: dict[str, Any]) -> dict[str, Any]:
     """Return a validated copy, raising `KnobError` on the first bad value.
 
+    Integer knobs reject booleans and fractional values rather than coercing them with `int`.
     Nothing is applied until every value passes, so a rejected batch cannot leave the run
     half-reconfigured.
     """
@@ -111,10 +131,7 @@ def validate_knobs(knobs: dict[str, Any]) -> dict[str, Any]:
                 raise KnobError(f"{key} must be one of {_CHOICES[key]}, got {text!r}")
             clean[key] = text
         else:
-            try:
-                number = int(value)
-            except (TypeError, ValueError):
-                raise KnobError(f"{key} must be an integer, got {value!r}") from None
+            number = _validate_int(key, value)
             lo, hi = _INT_RANGE[key]
             if not lo <= number <= hi:
                 raise KnobError(f"{key} must be in [{lo}, {hi}], got {number}")

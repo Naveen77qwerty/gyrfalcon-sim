@@ -217,6 +217,11 @@ make netem-demo  # Shows usage for tc netem (requires root)
 # See gyrfalcon/udp_demo.py and gyrfalcon/net/udp_path.py for example usage
 ```
 
+The receive thread only queues datagrams; packet callbacks run on the thread that steps the
+simulator, so real-socket input cannot mutate protocol state from the socket thread. Send and
+callback failures are logged with the affected packet instead of being silently discarded, and a
+failing callback does not stop later packets from being delivered.
+
 ## Results
 
 Every figure is produced by `make plots` and committed next to the code that produced it, so

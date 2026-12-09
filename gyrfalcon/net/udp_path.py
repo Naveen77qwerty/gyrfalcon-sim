@@ -2,12 +2,16 @@
 from __future__ import annotations
 
 import json
+import logging
+import queue
 import socket
 import threading
 from collections.abc import Callable
 from typing import Any
 
 from gyrfalcon.net.packet import Packet
+
+_LOG = logging.getLogger(__name__)
 
 
 def _packet_to_dict(pkt: Packet) -> dict[str, Any]:
@@ -82,6 +86,11 @@ class UdpPath:
         self._sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
         self._sock.bind(local_addr)
         self._sock.settimeout(0.01)
+        # The receive thread only enqueues. The simulator owns the callback and drains this
+        # queue on its own thread, so packet delivery never races protocol state.
+        self._inbox: queue.Queue[Packet] = queue.Queue()
+        self._drain_lock = threading.Lock()
+        self._drain_pending = False
         self._running = True
         self._thread = threading.Thread(target=self._recv_loop, daemon=True)
         self._thread.start()
@@ -120,7 +129,55 @@ class UdpPath:
             data = json.dumps(_packet_to_dict(pkt)).encode("utf-8")
             self._sock.sendto(data, self.remote_addr)
         except Exception:
-            pass
+            _LOG.exception(
+                "%s: failed to send conn=%s flow=%s psn=%s to %s",
+                self.name, pkt.conn, pkt.flow, pkt.psn, self.remote_addr,
+            )
+
+    def _schedule_drain(self) -> None:
+        """Post one queue-drain event on the simulator thread.
+
+        Called by the receive thread. The pending flag coalesces a burst of datagrams into a
+        single scheduled callback, while the simulator's thread-safe `schedule` makes the
+        cross-thread post itself safe.
+        """
+        with self._drain_lock:
+            if self._drain_pending:
+                return
+            self._drain_pending = True
+        try:
+            self.sim.schedule(0.0, self._drain_inbox)
+        except Exception:
+            with self._drain_lock:
+                self._drain_pending = False
+            _LOG.exception("%s: could not schedule packet delivery", self.name)
+
+    def _drain_inbox(self) -> None:
+        """Deliver queued packets. Runs only on the thread that owns the simulator."""
+        while True:
+            while True:
+                try:
+                    pkt = self._inbox.get_nowait()
+                except queue.Empty:
+                    break
+                deliver = self._deliver
+                if deliver is None:
+                    continue
+                try:
+                    deliver(pkt)
+                except Exception:
+                    # A bad callback must not take down the socket thread or the simulation.
+                    # Report the packet that failed so the error can actually be traced.
+                    _LOG.exception(
+                        "%s: delivery callback failed for conn=%s flow=%s psn=%s kind=%s",
+                        self.name, pkt.conn, pkt.flow, pkt.psn, pkt.kind,
+                    )
+            # Packets can arrive while the loop above is running. Only clear the flag once
+            # the queue is really empty; otherwise drain again under the same pending flag.
+            with self._drain_lock:
+                if self._inbox.empty():
+                    self._drain_pending = False
+                    return
 
     def _recv_loop(self) -> None:
         while self._running:
@@ -129,21 +186,21 @@ class UdpPath:
             except socket.timeout:
                 continue
             except Exception:
+                if self._running:
+                    _LOG.exception("%s: receive failed", self.name)
                 break
             try:
                 d = json.loads(data.decode("utf-8"))
+                pkt = _dict_to_packet(d)
             except Exception:
+                _LOG.warning("%s: dropped malformed UDP packet", self.name, exc_info=True)
                 continue
-            pkt = _dict_to_packet(d)
-            if self._deliver:
-                try:
-                    self._deliver(pkt)
-                except Exception:
-                    pass
+            self._inbox.put(pkt)
+            self._schedule_drain()
 
     def close(self) -> None:
         self._running = False
         try:
             self._sock.close()
         except Exception:
-            pass
+            _LOG.exception("%s: failed to close socket", self.name)
